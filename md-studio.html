@@ -5049,9 +5049,13 @@ return exports;
     let currentMarkdown = '';
     let currentFilename = '';
     let currentFileHandle = null;
-    let lastDirHandle = null;
     let viewMode = 'preview';
     let isDirty = false;
+    let openRequest = 0;
+    let documentRevision = 0;
+    let editRevision = 0;
+    let renderRevision = 0;
+    let saveInProgress = false;
     let renderedMarkdown = null;   // markdown atualmente refletido no DOM do preview
     let contentEdited = false;     // houve digitação no modo inline desde a última entrada
 
@@ -5090,29 +5094,34 @@ return exports;
        Rendering Pipeline
        ══════════════════════════════════════════ */
     // Carga inicial de um documento (arquivo aberto, colado ou arrastado)
-    async function renderMarkdown(text, filename) {
+    async function renderMarkdown(text, filename, handle = null, request = ++openRequest) {
+      if (request !== openRequest) return;
+      if (isDirty && !window.confirm('Descartar as alterações não salvas do documento atual?')) return;
+      documentRevision++;
+      currentFileHandle = handle;
       currentMarkdown = text;
+      contentEdited = false;
+      editor.value = text;
       currentFilename = filename || '';
       isDirty = false;
       updateTitle();
 
-      await renderContent(text);
-
       welcome.style.display = 'none';
       btnSave.style.display = 'inline-flex';
-      setView('preview');
       contentWrapper.scrollTop = 0;
+      await setView('preview', { commit: false });
     }
 
     // Renderiza Markdown -> HTML dentro de #content (pipeline completo)
     async function renderContent(text) {
+      const revision = ++renderRevision;
       content.innerHTML = marked.parse(text, { gfm: true, breaks: true });
       processAlerts(content);
       highlightCode(content);
       addCopyButtons(content);
+      renderedMarkdown = text;
       await renderMermaidBlocks(content);
-      renderMath(content);
-      renderedMarkdown = text;   // o DOM agora reflete exatamente este markdown
+      if (revision === renderRevision) renderMath(content);
     }
 
     /* ── Título + indicador de alterações ──── */
@@ -5126,6 +5135,7 @@ return exports;
     }
 
     function markDirty() {
+      editRevision++;
       if (isDirty) return;
       isDirty = true;
       updateTitle();
@@ -5295,31 +5305,30 @@ return exports;
           types: [{ description: 'Markdown', accept: { 'text/markdown': ['.md', '.markdown', '.mdown', '.mkd'] } }],
           multiple: false,
         };
-        // Remember last directory
-        if (lastDirHandle) opts.startIn = lastDirHandle;
-        else if (currentFileHandle) opts.startIn = currentFileHandle;
+        if (currentFileHandle) opts.startIn = currentFileHandle;
 
+        const request = ++openRequest;
         window.showOpenFilePicker(opts).then(async ([handle]) => {
-          currentFileHandle = handle;
-          // Store parent directory for next open
-          if (handle.getParent) {
-            try { lastDirHandle = await handle.getParent(); } catch (e) {}
-          }
           const file = await handle.getFile();
           const text = await file.text();
-          renderMarkdown(text, file.name);
+          await renderMarkdown(text, file.name, handle, request);
         }).catch(() => {});
       } else {
         fileInput.click();
       }
     }
 
+    function readUnlinkedFile(file) {
+      const request = ++openRequest;
+      const reader = new FileReader();
+      reader.onload = () => renderMarkdown(reader.result, file.name, null, request);
+      reader.readAsText(file);
+    }
+
     fileInput.addEventListener('change', e => {
       const file = e.target.files[0];
       if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => renderMarkdown(reader.result, file.name);
-      reader.readAsText(file);
+      readUnlinkedFile(file);
       fileInput.value = '';
     });
 
@@ -5339,16 +5348,12 @@ return exports;
       }
     }
 
-    async function setView(mode) {
-      commitCurrentView();
+    async function setView(mode, { commit = true } = {}) {
+      if (commit) commitCurrentView();
       content.contentEditable = 'false';
-
-      // Modos que mostram o conteúdo renderizado: re-renderizar se a fonte mudou
-      if ((mode === 'preview' || mode === 'edit') && currentMarkdown !== renderedMarkdown) {
-        await renderContent(currentMarkdown);
-      }
-
       viewMode = mode;
+      const rendering = mode !== 'source' && currentMarkdown !== renderedMarkdown
+        ? renderContent(currentMarkdown) : null;
       contentWrapper.style.display = (mode === 'preview' || mode === 'edit') ? 'block' : 'none';
       editorWrapper.style.display  = (mode === 'source') ? 'block' : 'none';
 
@@ -5365,66 +5370,71 @@ return exports;
         contentWrapper.classList.remove('is-editing');
       }
       if (mode === 'source') { editor.value = currentMarkdown; editor.focus(); }
+      await rendering;
     }
 
     /* ══════════════════════════════════════════
        Save
        ══════════════════════════════════════════ */
     async function saveFile() {
-      // Incorpora edição pendente (inline ou código-fonte) antes de salvar
+      if (saveInProgress || welcome.style.display !== 'none') return;
       commitCurrentView();
-      if (!currentMarkdown) return;
-
+      const text = currentMarkdown;
+      const filename = currentFilename || 'documento.md';
+      const revision = documentRevision;
+      const edits = editRevision;
+      let handle = currentFileHandle;
+      const sameDocument = () => revision === documentRevision;
+      saveInProgress = true;
       const flash = ok => {
+        if (!sameDocument()) return;
         const orig = btnSave.textContent;
         btnSave.textContent = ok ? 'SALVO' : 'ERRO';
         btnSave.classList.add('copied');
         setTimeout(() => { btnSave.textContent = orig; btnSave.classList.remove('copied'); }, 2000);
       };
 
-      // 1) Grava de volta no próprio arquivo (File System Access API)
-      if (currentFileHandle && currentFileHandle.createWritable) {
-        try {
-          const perm = currentFileHandle.queryPermission
-            ? await currentFileHandle.queryPermission({ mode: 'readwrite' })
-            : 'granted';
-          if (perm !== 'granted' && currentFileHandle.requestPermission) {
-            const req = await currentFileHandle.requestPermission({ mode: 'readwrite' });
+      try {
+        if (handle?.createWritable) {
+          const perm = handle.queryPermission ? await handle.queryPermission({ mode: 'readwrite' }) : 'granted';
+          if (!sameDocument()) return;
+          if (perm !== 'granted' && handle.requestPermission) {
+            const req = await handle.requestPermission({ mode: 'readwrite' });
             if (req !== 'granted') throw new Error('Permissão negada');
           }
-          const writable = await currentFileHandle.createWritable();
-          await writable.write(currentMarkdown);
-          await writable.close();
-          isDirty = false; updateTitle(); flash(true);
-          return;
-        } catch (e) { console.error('Save failed', e); flash(false); return; }
-      }
-
-      // 2) "Salvar como" se a API existir mas não houver handle
-      if (window.showSaveFilePicker) {
-        try {
-          const handle = await window.showSaveFilePicker({
-            suggestedName: currentFilename || 'documento.md',
+        } else if (window.showSaveFilePicker) {
+          handle = await window.showSaveFilePicker({
+            suggestedName: filename,
             types: [{ description: 'Markdown', accept: { 'text/markdown': ['.md', '.markdown'] } }],
           });
-          const writable = await handle.createWritable();
-          await writable.write(currentMarkdown);
-          await writable.close();
-          currentFileHandle = handle;
-          currentFilename = handle.name || currentFilename;
-          isDirty = false; updateTitle(); flash(true);
-          return;
-        } catch (e) { if (e.name !== 'AbortError') { console.error(e); flash(false); } return; }
-      }
+        }
 
-      // 3) Fallback: download
-      const blob = new Blob([currentMarkdown], { type: 'text/markdown' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url; a.download = currentFilename || 'documento.md';
-      a.click();
-      URL.revokeObjectURL(url);
-      isDirty = false; updateTitle(); flash(true);
+        if (!sameDocument()) return;
+        if (handle?.createWritable) {
+          const writable = await handle.createWritable();
+          await writable.write(text);
+          await writable.close();
+          if (!sameDocument()) return;
+          currentFileHandle = handle;
+          currentFilename = handle.name || filename;
+        } else {
+          const blob = new Blob([text], { type: 'text/markdown' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url; a.download = filename;
+          a.click();
+          URL.revokeObjectURL(url);
+        }
+        if (edits === editRevision) {
+          isDirty = false;
+          flash(true);
+        }
+        updateTitle();
+      } catch (e) {
+        if (e.name !== 'AbortError') { console.error('Save failed', e); flash(false); }
+      } finally {
+        saveInProgress = false;
+      }
     }
 
     /* ══════════════════════════════════════════
@@ -5452,9 +5462,7 @@ return exports;
       e.preventDefault(); dragCounter = 0; dropZone?.classList.remove('drag-over');
       const file = e.dataTransfer.files[0];
       if (file && /\.(md|markdown|mdown|mkd|txt)$/i.test(file.name)) {
-        const reader = new FileReader();
-        reader.onload = () => renderMarkdown(reader.result, file.name);
-        reader.readAsText(file);
+        readUnlinkedFile(file);
       }
     });
 
@@ -5494,6 +5502,7 @@ return exports;
         e.preventDefault();
         const s = editor.selectionStart, end = editor.selectionEnd;
         editor.value = editor.value.slice(0, s) + '  ' + editor.value.slice(end);
+        markDirty();
         editor.selectionStart = editor.selectionEnd = s + 2;
       }
     });
